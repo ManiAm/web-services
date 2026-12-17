@@ -1,6 +1,11 @@
 # Authentication and Authorization
 
-**Authentication** (AuthN) verifies *who* is making a request. **Authorization** (AuthZ) determines *what they are allowed to do*. These are two separate steps: a user might be authenticated but still forbidden from accessing an admin endpoint or deleting another user's data.
+**Authentication** verifies *who* is making a request. **Authorization** determines *what they are allowed to do*. These are two separate steps: a user might be authenticated but still forbidden from accessing an admin endpoint or deleting another user's data.
+
+| Concept | Question |
+| ------- | -------- |
+| **Authentication** (AuthN) | Who are you? |
+| **Authorization** (AuthZ) | What are you allowed to do? |
 
 ## Authentication
 
