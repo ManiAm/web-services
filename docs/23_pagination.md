@@ -55,6 +55,8 @@ ORDER BY created_at, id
 LIMIT 5 OFFSET 20;
 ```
 
+> For more details on `LIMIT` and `OFFSET` in SQL, see [Limiting Results](https://github.com/ManiAm/relational-databases/blob/master/docs/10_sql_dql.md#limiting-results).
+
 Imagine the result after filtering the `orders` table to `user_id = 123` and sorting by `created_at` and `id` (primary key of each order):
 
 | Row | id | created_at | amount | Offset Status |
