@@ -16,13 +16,19 @@ Pagination is the practice of dividing a large API result set into smaller, mana
 
 ## Pagination Strategies
 
-There are two widely used approaches to pagination, each with different trade-offs:
+For web APIs, the two widely used pagination strategies are **offset-based** and **cursor-based**:
 
-- **Offset-based** — the client specifies which position to start from and how many records to return.
-- **Cursor-based** — the client provides a cursor, such as an opaque token or a record identifier, representing a position in the result set.
+- **Offset-based** — the client specifies how many records to skip and how many to return (e.g., `LIMIT 20 OFFSET 100`). Stateless and simple, but performance degrades at high offsets because the database must scan and discard skipped rows.
 
-The sections below explain each strategy in detail.
+- **Cursor-based** — the server provides a token (a cursor) that the client passes back to fetch the next page. Under the hood, it typically relies on **keyset queries** that seek directly to the right position rather than counting rows to skip.
 
+<img src="../pics/pagination-stra.png" alt="segment" width="500">
+
+Offset-based pagination is generally **stateless**. Cursor-based pagination can also be stateless when the cursor contains sufficient information to reconstruct the next query. Alternatively, a cursor may reference pagination state maintained on the server — for example, [Google's API guidelines](https://google.aip.dev/158) describe designs that save page tokens in a database. Stateless implementations are a natural fit for horizontally scaled and load-balanced environments, where any server can handle any request.
+
+The sections below cover offset-based pagination first, then introduce keyset querying — the database-level technique that makes cursor-based pagination efficient — before explaining cursor-based pagination itself.
+
+> **Note:** Other pagination mechanisms exist — such as [database cursors](https://github.com/ManiAm/relational-databases/blob/master/docs/25_cursors.md) (a database-managed pointer for iterating through query results) and search-engine [scroll APIs](https://www.elastic.co/guide/en/elasticsearch/reference/current/scroll-api.html). These are distinct from API-level cursor-based pagination and maintain server-side state, making them more complex to manage in stateless, horizontally scaled HTTP architectures.
 
 
 ## Offset-Based Pagination
@@ -49,13 +55,14 @@ This skips the first 20 records and returns the next 5 (records 21–25).
 Internally, the server typically translates this to a SQL query like:
 
 ```sql
-SELECT * FROM orders
+SELECT *
+FROM orders
 WHERE user_id = 123
 ORDER BY created_at, id
 LIMIT 5 OFFSET 20;
 ```
 
-> For more details on `LIMIT` and `OFFSET` in SQL, see [Limiting Results](https://github.com/ManiAm/relational-databases/blob/master/docs/10_sql_dql.md#limiting-results).
+> See [`LIMIT` / `OFFSET`](https://github.com/ManiAm/relational-databases/blob/master/docs/10_sql_dql.md#limiting-results) for a refresher on the SQL syntax.
 
 Imagine the result after filtering the `orders` table to `user_id = 123` and sorting by `created_at` and `id` (primary key of each order):
 
@@ -73,7 +80,7 @@ Imagine the result after filtering the `orders` table to `user_id = 123` and sor
 
 > **Note:** The `ORDER BY` clause includes both `created_at` and `id` to ensure deterministic ordering. Without a unique tie-breaker like `id`, rows with identical `created_at` values may appear in an unpredictable order across requests. [PostgreSQL explicitly recommends](https://www.postgresql.org/docs/current/queries-limit.html) using a unique ordering when combining `LIMIT` and `OFFSET`.
 
-Here is a real-world example: [InfluxDB Pagination Documentation](https://docs.influxdata.com/influxdb/v2/api/pagination/)
+For a real-world example of offset–limit pagination, see the [InfluxDB Pagination Documentation](https://docs.influxdata.com/influxdb/v2/api/pagination/).
 
 ### Page–Limit
 
@@ -104,16 +111,96 @@ Offset-based pagination is easy to understand and implement, but it has notable 
 
 - **Performance degrades at high offsets.** The database typically needs to process and skip preceding rows before returning the requested page. As the offset increases, the query generally becomes more expensive. [PostgreSQL confirms](https://www.postgresql.org/docs/current/queries-limit.html) that skipped rows still need to be computed internally.
 
-- **Results can become inconsistent.** If records are inserted or deleted while a client is paginating, items may be duplicated or skipped between pages. For example, the first request returns records 10, 20, 30. A new record 5 is then inserted, shifting all rows forward. The second request at `offset=3` now returns 30, 40, 50 — record 30 appears twice.
+- **Results can become inconsistent.** If records are inserted or deleted while a client is paginating, items may be duplicated or skipped between pages.
+
+    For example, suppose the sorted result set is [10, 20, 30, 40, 50, …] and the first request with `limit=3` returns records 10, 20, 30. Before the next request, a new record with sort value 5 is inserted, shifting the sorted set to [5, 10, 20, 30, 40, 50, …]. Each existing row's position moves forward by one. The second request at `offset=3` now returns 30, 40, 50 — record 30 appears on both pages.
 
     <img src="../pics/duplicate-example.png" alt="Duplicate record during offset pagination" width="700">
 
 
-## Cursor-Based Pagination
+## Keyset Querying
 
-Cursor-based pagination uses a **cursor** — a value representing a position in an ordered result set, such as an opaque token or a record identifier — to retrieve the next or previous page of results. A common implementation is **keyset pagination**, where the server uses the sorting values of the last returned record to query subsequent records efficiently.
+Keyset querying (also called the **seek method**) addresses the two main problems with offset querying — performance degradation at high offsets and inconsistent results during concurrent writes — by replacing the row-count offset with a value-based anchor.
+
+Instead of saying "skip 1000 rows and give me the next 20," the client says "give me the next 20 rows after the last row I saw." The server uses the sort-key values of that last row in a `WHERE` clause, and the database can seek directly to that position using an index — no matter how deep into the result set the client has progressed.
 
 ### How It Works
+
+Using the same `orders` table from the offset examples, here is how keyset querying retrieves results:
+
+**First page** — no anchor yet, so just fetch the first batch:
+
+```sql
+SELECT *
+FROM orders
+WHERE user_id = 123
+ORDER BY created_at, id
+LIMIT 5;
+```
+
+| id | created_at | amount |
+|---|---|---|
+| 5 | 2026-01-01 | $20 |
+| 12 | 2026-01-03 | $35 |
+| 23 | 2026-01-15 | $18 |
+| 31 | 2026-02-02 | $50 |
+| 42 | 2026-02-10 | $29 |
+
+The client records the sort-key values of the last row: `created_at = '2026-02-10'` and `id = 42`.
+
+**Second page** — the client passes those values back, and the server uses them in a `WHERE` clause:
+
+```sql
+SELECT *
+FROM orders
+WHERE user_id = 123
+  AND (created_at, id) > ('2026-02-10', 42)
+ORDER BY created_at, id
+LIMIT 5;
+```
+
+The database uses a [row-value comparison](https://www.postgresql.org/docs/current/functions-comparisons.html#ROW-WISE-COMPARISON) — `(created_at, id) > ('2026-02-10', 42)` — which works like a compound "greater than" across both columns: it first compares `created_at`, and only uses `id` to break ties. With a composite index — an index that covers multiple columns — on `(user_id, created_at, id)`, the database can seek directly to the right position in the index and read the next 5 entries. It does not scan or discard any preceding rows, so the cost is the same regardless of how deep the client has progressed.
+
+### Why It Solves the Offset Problems
+
+**Consistent performance** — With an offset query, `OFFSET 10000` forces the database to process and skip 10,000 rows before returning the requested page. With keyset querying and a suitable index, the cost of retrieving a page remains relatively stable regardless of pagination depth, because the database can seek directly to the anchor rather than processing all preceding rows.
+
+Under ideal indexed conditions, the approximate complexity is:
+
+| Strategy | Time complexity |
+|---|---|
+| Offset query | O(offset + page size) |
+| Keyset query | O(log N + page size) |
+
+Where *N* is the number of indexed entries. [PostgreSQL documents](https://www.postgresql.org/docs/current/queries-limit.html) both the overhead of skipping rows and the optimization possible with indexed ordering.
+
+**Stability during writes** — The anchor is a *value*, not a *position*. If a new row is inserted before the anchor, it does not shift subsequent rows forward — the `WHERE` clause still seeks to the same point. This avoids the duplicate and skipped-record problems caused by positional shifts during concurrent inserts and deletes.
+
+However, keyset querying does not guarantee a frozen view of the data (snapshot consistency) across requests. New rows inserted before the anchor will not appear in results, rows whose sort keys change may be duplicated or skipped, and deleted rows may disappear before being retrieved.
+
+### Requirements
+
+- **Deterministic, unique ordering.** The sort key must produce a total order, meaning every row occupies a unique position in the sorted sequence. A single column like `created_at` is not safe on its own because multiple rows can share the same timestamp. Always include a unique tie-breaker, typically the primary key: `ORDER BY created_at, id`.
+- **A matching composite index.** For the query above, an index on `(user_id, created_at, id)` lets the database seek directly to the anchor position if the optimizer chooses an appropriate index scan. Without it, the database may fall back to a sequential scan (reading every row in the table), which eliminates the performance advantage of keyset querying.
+- **Non-null sort keys.** Sort-key columns should preferably be `NOT NULL`. The row-value comparison above assumes non-null values — [SQL comparisons involving `NULL`](https://www.postgresql.org/docs/current/functions-comparison.html) evaluate to unknown rather than true or false, which can cause rows to be silently excluded from results. If nullable columns are unavoidable, the keyset predicate must explicitly account for `NULL` ordering (e.g., `NULLS LAST`).
+
+> **Note:** If a row's sort key changes between requests (for example, an `updated_at` timestamp is modified), that row may appear twice or be skipped. Using immutable sort keys — such as a creation timestamp combined with a unique ID — avoids this problem.
+
+### Limitations
+
+- **No random page access.** The client can only move forward (or backward) from a known position — it cannot jump to "page 50" without traversing the preceding pages.
+- **Tied to a fixed sort order.** Each supported sort order should have a suitable index for efficient retrieval. One index may support multiple sort orders, including reverse scans.
+
+Keyset querying provides query-level efficiency. An API can expose the sort-key values directly as request parameters, or encapsulate them in an opaque cursor. The latter approach — cursor-based pagination — decouples the API contract from the database schema, as the next section explains.
+
+
+## Cursor-Based Pagination
+
+Cursor-based pagination is an API-level strategy in which the client passes a **cursor** — an opaque token — to identify where pagination should continue. It is commonly implemented using [keyset queries](#keyset-querying), with the token encapsulating the sort-key values. However, a cursor may also represent an existing resource ID (as in [Stripe's `starting_after` parameter](https://docs.stripe.com/api/pagination)), an encoded offset, or a reference to server-side pagination state.
+
+### The Cursor Abstraction
+
+When cursor-based pagination is backed by keyset queries, the server wraps the sort-key values in an opaque token rather than exposing them directly in the API. This decouples the client from the database schema.
 
 **Initial request** (no cursor):
 
@@ -149,58 +236,44 @@ The client passes the cursor back to the server without interpreting its content
 GET /users/123/orders?limit=5&after=eyJpZCI6MjB9
 ```
 
-Internally, if the cursor encodes `id = 20`, the server translates this to:
+Internally, the server decodes the cursor to extract the keyset values and runs a keyset query:
 
 ```sql
-SELECT * FROM orders
-WHERE user_id = 123 AND id > 20
+SELECT *
+FROM orders
+WHERE user_id = 123
+  AND id > 20
 ORDER BY id
 LIMIT 5;
 ```
 
-This returns up to five orders with IDs greater than 20, ordered by ID. With an appropriate index, the database can seek directly to the cursor position without scanning preceding rows.
+The client never sees `id > 20` — it only sees the opaque token `eyJpZCI6MjB9`. This means the server can change the sort columns, switch from a single-column key to a composite key, or restructure the index without breaking existing clients.
 
-For multi-column sorting (for example, by `created_at` and `id`), the cursor contains both values:
+### Why Wrap Keyset in a Cursor?
 
-```sql
-SELECT * FROM orders
-WHERE user_id = 123
-  AND (created_at, id) > ('2026-12-13 10:00:00', 100)
-ORDER BY created_at, id
-LIMIT 50;
-```
+Cursor-based pagination inherits all the [performance and consistency advantages of keyset querying](#why-it-solves-the-offset-problems). When an opaque cursor is used, it adds **decoupling**:
 
-With a corresponding composite index:
+- **Schema independence.** Raw keyset parameters (e.g., `?after_created_at=...&after_id=...`) expose the sort columns as part of the public contract — any schema change breaks clients. An opaque cursor hides these details, allowing the server to evolve its schema freely.
+- **Flexibility.** The token can encode additional state beyond sort keys — such as filter parameters, a shard identifier, or a version number — without changing the API surface.
+- **Tamper resistance.** Production tokens can be protected using different mechanisms depending on the goal:
 
-```sql
-CREATE INDEX idx_orders_user_created_at_id
-ON orders (user_id, created_at, id);
-```
-
-For the single-column cursor example (`ORDER BY id`), a suitable index would be:
-
-```sql
-CREATE INDEX idx_orders_user_id_id
-ON orders (user_id, id);
-```
-
-Appropriate indexes and fully unique ordering are important for efficient keyset pagination. [PostgreSQL's documentation](https://www.postgresql.org/docs/current/indexes-ordering.html) covers index design for ordered queries.
-
-### Advantages
-
-- **Efficient at large depths.** With an appropriate index, the database can locate the cursor position efficiently and retrieve subsequent records without scanning and discarding all preceding rows. As a result, performance is generally less sensitive to pagination depth compared to offset-based pagination.
-- **More consistent results.** Because results are anchored to sorting values rather than a row count, cursor-based pagination is less susceptible to duplicates and skipped records caused by concurrent insertions and deletions. However, it does not provide a consistent snapshot of the dataset across requests. If sorting values change between requests (for example, an `updated_at` timestamp is modified), records may still shift position and appear twice or be missed. Using immutable sorting values, such as a creation timestamp combined with a unique ID, reduces this risk.
-- **Well-suited for real-time feeds.** Infinite scrolling, activity streams, and similar use cases benefit from cursor-based pagination.
+    | Mechanism | Purpose |
+    |---|---|
+    | Base64 | Encoding (not security) |
+    | HMAC signature | Detects unauthorized modification |
+    | Authenticated encryption | Provides both confidentiality and integrity |
+    | Random server-side token | Indirection to stored pagination state |
 
 ### Trade-Offs
 
-- **More complex to implement.** The server must generate, encode, and decode cursors, and the client must store and pass them.
-- **Limited random page access.** Clients generally cannot jump directly to an arbitrary page number without obtaining or previously storing the corresponding cursor.
-- **Requires a deterministic sort order.** Keyset pagination requires a stable, unique ordering, which may be based on a single column (such as `id`) or a combination of columns (such as `created_at` and `id`). [Microsoft's EF Core documentation](https://learn.microsoft.com/en-us/ef/core/querying/pagination#keyset-pagination) explicitly recommends fully unique ordering and describes multi-column keyset pagination.
+Cursor-based pagination inherits the [keyset limitations](#limitations) — no random page access and a requirement for deterministic sort orders with matching indexes. It adds a small amount of additional complexity:
+
+- **Encoding and decoding.** The server must generate and validate cursors on every request, potentially including encoding, signing, encryption, or server-side state lookups.
+- **Opaque to clients.** Clients cannot construct cursors manually — they must follow the links the server provides, which makes debugging and ad-hoc testing slightly harder.
 
 ## Pagination Response Metadata
 
-When a server returns a page of results, it typically includes **metadata** alongside the data so the client knows how to navigate through the full result set. The exact fields vary by API, but most fall into a few common patterns.
+When a server returns a page of results, it typically includes **pagination metadata** alongside the data so the client knows where it is in the result set and how to fetch more. The exact fields vary by API, but most follow one of a few common patterns.
 
 ### Offset-Based Metadata
 
@@ -230,7 +303,7 @@ For offset or page-based pagination, the server usually returns enough informati
 
 ### Cursor-Based Metadata
 
-For cursor-based pagination, the server provides opaque tokens for navigating forward (and sometimes backward), without exposing total counts:
+For cursor-based pagination, the server provides opaque tokens for navigating forward (and sometimes backward). Total counts are typically omitted, but can be included if needed:
 
 ```json
 {
@@ -247,16 +320,18 @@ For cursor-based pagination, the server provides opaque tokens for navigating fo
 | `previous_cursor` (or `before`) | Opaque token to fetch the previous page (if supported) |
 | `has_more` (or `has_next_page`) | Boolean indicating whether more results exist |
 
-A common technique for determining `has_more` without an expensive count query is to retrieve `limit + 1` records. For example, if the client requests five records:
+A common technique for determining `has_more` without running an expensive count query is to request one extra record — `limit + 1` — from the database. For example, if the client requests five records, the server queries for six:
 
 ```sql
-SELECT * FROM orders
-WHERE user_id = 123 AND id > 20
+SELECT *
+FROM orders
+WHERE user_id = 123
+  AND id > 20
 ORDER BY id
 LIMIT 6;
 ```
 
-If six records are returned, the server returns only the first five and sets `has_more = true`. The `next_cursor` is generated from the last **returned** record (the fifth), not the extra record. If fewer than six records are returned, the server returns the available records and sets `has_more = false`.
+If the database returns all six records, the server strips the extra record, returns only the first five to the client, and sets `has_more = true`. The `next_cursor` is derived from the last **returned** record (the fifth), not the extra one. If the database returns fewer than six records, the server returns whatever is available and sets `has_more = false`.
 
 ### Link Headers
 
@@ -280,41 +355,46 @@ This follows the [IETF RFC 8288 (Web Linking)](https://datatracker.ietf.org/doc/
 
 | API | Style | Key response fields |
 |---|---|---|
-| [GitHub](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api) | Link headers + page-based | `Link` header with `next`, `prev`, `first`, `last` |
-| [Stripe](https://docs.stripe.com/api/pagination) | Cursor-based | `has_more`, `url`, `data` |
-| [Slack](https://api.slack.com/docs/pagination) | Cursor-based | `response_metadata.next_cursor` |
-| [Twitter/X](https://developer.x.com/en/docs/twitter-api/pagination) | Cursor-based | `meta.next_token`, `meta.result_count` |
-| [Spotify](https://developer.spotify.com/documentation/web-api) | Offset-based | `total`, `limit`, `offset`, `next`, `previous` |
+| [GitHub](https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api) | Page-based, cursor-based, or time-based, depending on the endpoint | `Link` header with `next`, `prev`, `first`, `last` |
+| [Stripe](https://docs.stripe.com/api/pagination) | Cursor-based using resource IDs | `has_more`, `url`, `data` |
+| [Slack](https://api.slack.com/docs/pagination) | Primarily cursor-based | `response_metadata.next_cursor` |
+| [Twitter/X](https://developer.x.com/en/docs/x-api/pagination) | Token-based cursor pagination | `meta.next_token`, `meta.result_count` |
+| [Spotify](https://developer.spotify.com/documentation/web-api) | Offset-based for many collection endpoints | `total`, `limit`, `offset`, `next`, `previous` |
 
 There is no universal standard for pagination metadata. Each API defines its own field names and structure, so always consult the specific API's documentation.
 
 ## Choosing a Strategy
 
-| Consideration | Offset-Based | Cursor-Based (Keyset) |
+The following table summarizes the key trade-offs between the two main API-level pagination strategies:
+
+| Consideration | Offset-Based | Cursor-Based (Keyset-backed) |
 |---|---|---|
 | Ease of implementation | Simple | More complex |
 | Random page access | Supported | Generally not supported |
 | Performance at large depths | Typically degrades | Generally stable with suitable indexes |
-| Consistency during writes | Susceptible to duplicates and skipped records | More resistant to concurrent changes |
+| Concurrent modifications | Susceptible to positional shifts | Resistant to positional shifts |
 | Snapshot consistency | Not guaranteed | Not guaranteed |
-| Sorting requirements | Deterministic ordering recommended | Stable, unique ordering required |
-| Total page count | Commonly provided via a separate count | Possible, but often omitted |
-| Best suited for | Admin dashboards, traditional page navigation | Large datasets, feeds, infinite scrolling |
+| Deterministic ordering | Required for reliable pagination | Required for reliable pagination |
+| Server-side state | Usually not required | Implementation-dependent |
+| Total count | Commonly provided | Often omitted |
+| Best suited for | Traditional page navigation | Large datasets, feeds, infinite scrolling |
 
-For most applications with small-to-medium datasets and traditional page-number navigation, **offset-based pagination** is a practical choice.
-
-For large-scale, high-throughput, or real-time systems, **cursor-based pagination** is the more robust approach.
+For most applications with small-to-medium datasets and traditional page-number navigation, **offset-based pagination** is a practical choice. For large-scale, high-throughput, or real-time systems where data is consumed sequentially, **keyset-backed cursor-based pagination** is generally preferable.
 
 ## Recommended Practices
 
-- **Default page size.** Provide a reasonable default (such as 20 or 50 records) so clients do not need to specify a limit on every request.
-- **Maximum page size.** Enforce a server-side upper limit to prevent excessively large requests from consuming too many resources.
-- **Deterministic ordering.** Always use an `ORDER BY` clause that establishes a fully unique ordering, either through a single unique column or a combination of columns. [Microsoft's EF Core documentation](https://learn.microsoft.com/en-us/ef/core/querying/pagination) explicitly recommends this.
-- **Input validation.** Reject invalid offsets, page numbers, limits, and cursors with clear error messages.
-- **Opaque cursors.** Avoid requiring clients to understand or construct cursor internals.
-- **Total counts.** Avoid running expensive `COUNT(*)` queries on large tables unless specifically required by the client.
-- **Consistent filters.** Preserve filtering and sorting parameters across pages to ensure coherent result sets.
-- **Introduce pagination early.** Design collection endpoints with pagination from the beginning. Adding pagination to an existing API that previously returned all records can introduce backward-incompatible behavior for existing clients. [Google's API design guidelines](https://google.aip.dev/158) explicitly emphasize this.
+Regardless of which strategy you choose, the following guidelines help ensure a reliable and developer-friendly pagination experience:
+
+- **Set a default page size.** Provide a sensible default (such as 20 or 50 records) so clients do not need to specify a limit on every request.
+- **Enforce a maximum page size.** Cap the allowed limit on the server side to prevent excessively large requests from consuming too many resources.
+- **Use deterministic ordering.** As discussed in the [keyset requirements](#requirements), always include an `ORDER BY` clause that produces a fully unique row order — either through a single unique column or a combination of columns with a unique tie-breaker. [Microsoft's EF Core documentation](https://learn.microsoft.com/en-us/ef/core/querying/pagination) explicitly recommends this for both offset and keyset queries.
+- **Validate inputs.** Reject invalid offsets, page numbers, limits, and cursors with clear error messages.
+- **Keep cursors opaque.** Do not require clients to understand or construct cursor internals.
+- **Validate cursor context.** Ensure that a cursor is valid for the requested collection, filters, and sort order. Perform resource authorization independently on every request — a valid cursor should never substitute for access control.
+- **Plan for cursor evolution.** Hiding sort keys behind an opaque cursor allows the server to evolve its implementation, but previously issued cursors still need to be supported, migrated, or expired appropriately. Consider adding a version field or expiration time to cursor tokens.
+- **Avoid unnecessary total counts.** Skip expensive `COUNT(*)` queries on large tables unless the client specifically needs a total.
+- **Preserve filters across pages.** Keep filtering and sorting parameters consistent across paginated requests to ensure coherent result sets.
+- **Introduce pagination early.** Design collection endpoints with pagination from the start. Retrofitting pagination onto an endpoint that previously returned all records can introduce backward-incompatible behavior. [Google's API design guidelines](https://google.aip.dev/158) explicitly emphasize this.
 
 ---
 
