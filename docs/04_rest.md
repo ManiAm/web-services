@@ -84,6 +84,14 @@ This URL can be broken down into two main parts.
 - **Host:** `api.example.com` — the server hosting the API.
 - **Port:** `5000` — optional; many APIs use standard ports (`443` for HTTPS, `80` for HTTP).
 
+> **Note:** The host in this example is a **domain name**, a human-readable name that the Domain Name System (DNS) translates into the server's IP address. Its parts are separated by dots and become more specific from right to left:
+>
+> | Part | Name | Meaning |
+> |---|---|---|
+> | `com` | Top-level domain (TLD) | The last part of the name; other examples are `org` and `net` |
+> | `example.com` | Registered domain | The name an organization registers and controls |
+> | `api.example.com` | Subdomain | A name the organization creates under its domain, here for its API |
+
 **Resource Path: `/users`**
 
 `/users` represents a collection of user resources.
@@ -150,6 +158,21 @@ https://api.example.com/users?limit=10&offset=20&sort=-created_at
 | **Format** | Part of the route (e.g., `/users/{id}`) | Key-value pairs separated by `&` (e.g., `?page=2&limit=10`) |
 | **Example** | `/books/45` → book with ID 45 | `/books?author=tolkien&year=1954` → filtered results |
 | **Required/Optional** | Typically required | Often optional, but can be required depending on the API |
+
+### URL Fragments
+
+A URL can also end with a **fragment**, which starts with a `#` symbol and comes after any query parameters. It usually points to a specific section of a web page:
+
+```text
+https://www.example.com/docs?lang=en#installation
+```
+
+When a user opens this URL, the browser handles it in two steps:
+
+1. It requests `/docs?lang=en` from the server, leaving out `#installation`.
+2. After receiving the page, it scrolls to the section identified as `installation`.
+
+The fragment is used locally by the browser and is **not sent to the server** in the HTTP request. Because an API never receives it, REST APIs do not use fragments as input. Any data the API needs must be sent another way, such as in a path parameter, query parameter, header, or request body.
 
 ## Origin
 
